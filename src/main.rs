@@ -1,4 +1,5 @@
 mod capture;
+mod compositor;
 
 use std::{
     collections::HashSet,
@@ -9,13 +10,29 @@ use std::{
 
 use ash::{khr, vk};
 use capture::CaptureManager;
+use compositor::{AlphaCompositor, QuadPushConstants};
 use egui_ash_renderer::{allocator::DefaultAllocator, DynamicRendering, Options, RenderMode, Renderer};
-use windows::Win32::{
-    Foundation::{BOOL, HWND, LPARAM, RECT, TRUE},
-    Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
-    UI::WindowsAndMessaging::{
-        EnumWindows, GetSystemMetrics, GetWindowTextW, IsIconic, IsWindowVisible,
-        SetWindowDisplayAffinity, SM_CXSCREEN, SM_CYSCREEN, WDA_EXCLUDEFROMCAPTURE,
+use windows::{
+    core::{w, PWSTR},
+    Win32::{
+        Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, TRUE},
+        Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+        System::{
+            Registry::{
+                RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
+                REG_OPTION_NON_VOLATILE,
+            },
+            Threading::{
+                OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        },
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetSystemMetrics, GetWindow, GetWindowRect,
+            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            SetWindowDisplayAffinity, GW_OWNER, SM_CXSCREEN, SM_CYSCREEN,
+            WDA_EXCLUDEFROMCAPTURE,
+        },
     },
 };
 use winit::{
@@ -30,8 +47,68 @@ use winit::{
 #[derive(Clone, Debug)]
 struct WindowInfo {
     hwnd: isize,
+    owner_hwnd: isize,
+    pid: u32,
+    exe_name: String,
+    class_name: String,
     title: String,
     rect: RECT,
+}
+
+fn get_exe_name_for_pid(pid: u32) -> String {
+    if pid == 0 {
+        return String::from("unknown.exe");
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::from("system.exe");
+        };
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+            .is_ok();
+        let _ = CloseHandle(handle);
+
+        if !ok || size == 0 {
+            return String::from("unknown.exe");
+        }
+        let full_path = String::from_utf16_lossy(&buf[..size as usize]);
+        full_path
+            .rsplit('\\')
+            .next()
+            .unwrap_or("unknown.exe")
+            .to_lowercase()
+    }
+}
+
+fn set_windows_toasts_enabled(enabled: bool) {
+    let val: u32 = if enabled { 1 } else { 0 };
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings");
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey,
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+            .is_ok()
+        {
+            let value_name = w!("NOC_GLOBAL_SETTING_TOASTS_ENABLED");
+            let bytes = val.to_le_bytes();
+            let _ = RegSetValueExW(hkey, value_name, 0, REG_DWORD, Some(&bytes));
+        }
+    }
 }
 
 fn enumerate_windows(ignore_a: HWND, ignore_b: HWND) -> Vec<WindowInfo> {
@@ -62,23 +139,51 @@ fn enumerate_windows(ignore_a: HWND, ignore_b: HWND) -> Vec<WindowInfo> {
                 return TRUE;
             }
 
-            let mut title_buf = [0u16; 256];
-            let len = GetWindowTextW(hwnd, &mut title_buf);
-            if len == 0 {
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width < 20 || height < 16 {
                 return TRUE;
             }
-            let title = String::from_utf16_lossy(&title_buf[..len as usize]);
 
-            let mut rect = RECT::default();
-            let _ = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                &mut rect as *mut _ as *mut _,
-                std::mem::size_of::<RECT>() as u32,
-            );
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let exe_name = get_exe_name_for_pid(pid);
+
+            let mut class_buf = [0u16; 256];
+            let class_len = GetClassNameW(hwnd, &mut class_buf);
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+
+            let mut title_buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut title_buf);
+            let title = if len == 0 {
+                if width < 320 && height < 70 {
+                    return TRUE;
+                }
+                if exe_name == "explorer.exe"
+                    || exe_name == "shellexperiencehost.exe"
+                    || exe_name == "searchhost.exe"
+                    || exe_name == "textinputhost.exe"
+                {
+                    return TRUE;
+                }
+                String::from("[Untitled Overlay]")
+            } else {
+                String::from_utf16_lossy(&title_buf[..len as usize])
+            };
+
+            let owner_hwnd = GetWindow(hwnd, GW_OWNER)
+                .map(|h| h.0 as isize)
+                .unwrap_or(0);
 
             list.push(WindowInfo {
                 hwnd: hwnd.0 as isize,
+                owner_hwnd,
+                pid,
+                exe_name,
+                class_name,
                 title,
                 rect,
             });
@@ -243,9 +348,7 @@ impl WindowTarget {
             .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(
-                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST,
-            )
+            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -338,6 +441,11 @@ struct VulkanApp {
     egui_state: egui_winit::State,
     open_windows: Vec<WindowInfo>,
     hidden_hwnds: HashSet<isize>,
+    known_hwnds: HashSet<isize>,
+    blacklisted_exes: HashSet<String>,
+    blacklisted_classes: HashSet<String>,
+    new_exe_input: String,
+    hide_notifications: bool,
     last_ui_refresh: Instant,
 
     _entry: ash::Entry,
@@ -351,13 +459,14 @@ struct VulkanApp {
 
     egui_renderer: ManuallyDrop<Renderer<DefaultAllocator>>,
     capture_manager: CaptureManager,
+    compositor: AlphaCompositor,
 }
 
 impl VulkanApp {
     fn new(event_loop: &ActiveEventLoop) -> Self {
         let entry = unsafe { ash::Entry::load().expect("Failed to load Vulkan DLL") };
         let app_info = vk::ApplicationInfo::default()
-            .application_name(c"DiscordCompositor")
+            .application_name(c"CloakCast")
             .api_version(vk::API_VERSION_1_3);
 
         let display_handle = event_loop.display_handle().unwrap().as_raw();
@@ -425,8 +534,8 @@ impl VulkanApp {
             &swapchain_loader,
             command_pool,
             event_loop,
-            "Discord Privacy Compositor - Control Panel",
-            LogicalSize::new(450.0, 600.0).into(),
+            "CloakCast - Control Panel",
+            LogicalSize::new(500.0, 680.0).into(),
             true,
         );
 
@@ -479,7 +588,19 @@ impl VulkanApp {
         let capture_manager = CaptureManager::new(&instance, physical_device)
             .expect("Failed to initialize Windows Graphics Capture");
 
+        let compositor = AlphaCompositor::new(&device, canvas_target.format);
+
+        let mut blacklisted_exes = HashSet::new();
+        blacklisted_exes.insert("discord.exe".to_string());
+        blacklisted_exes.insert("1password.exe".to_string());
+        blacklisted_exes.insert("keepassxc.exe".to_string());
+        blacklisted_exes.insert("bitwarden.exe".to_string());
+
+        let mut blacklisted_classes = HashSet::new();
+        blacklisted_classes.insert("MyDockAPP".to_string());
+
         let open_windows = enumerate_windows(control_target.hwnd, canvas_target.hwnd);
+        let known_hwnds: HashSet<isize> = open_windows.iter().map(|w| w.hwnd).collect();
 
         Self {
             control_target,
@@ -488,6 +609,11 @@ impl VulkanApp {
             egui_state,
             open_windows,
             hidden_hwnds: HashSet::new(),
+            known_hwnds,
+            blacklisted_exes,
+            blacklisted_classes,
+            new_exe_input: String::new(),
+            hide_notifications: false,
             last_ui_refresh: Instant::now(),
             _entry: entry,
             instance,
@@ -499,7 +625,55 @@ impl VulkanApp {
             command_pool,
             egui_renderer: ManuallyDrop::new(egui_renderer),
             capture_manager,
+            compositor,
         }
+    }
+
+    fn compute_effective_hidden(&mut self, windows: &[WindowInfo]) -> HashSet<isize> {
+        let hidden_pids: HashSet<u32> = windows
+            .iter()
+            .filter(|w| self.hidden_hwnds.contains(&w.hwnd))
+            .map(|w| w.pid)
+            .collect();
+
+        for win in windows {
+            if !self.known_hwnds.contains(&win.hwnd) {
+                self.known_hwnds.insert(win.hwnd);
+                if hidden_pids.contains(&win.pid) {
+                    self.hidden_hwnds.insert(win.hwnd);
+                }
+            }
+        }
+
+        let mut effective = self.hidden_hwnds.clone();
+
+        for win in windows {
+            if self.blacklisted_exes.contains(&win.exe_name) {
+                effective.insert(win.hwnd);
+            }
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for win in windows {
+                if win.owner_hwnd != 0
+                    && effective.contains(&win.owner_hwnd)
+                    && !effective.contains(&win.hwnd)
+                {
+                    effective.insert(win.hwnd);
+                    changed = true;
+                }
+            }
+        }
+
+        for win in windows {
+            if self.blacklisted_classes.contains(&win.class_name) {
+                effective.insert(win.hwnd);
+            }
+        }
+
+        effective
     }
 
     fn build_ui(&mut self, ui: &mut egui::Ui) {
@@ -509,11 +683,73 @@ impl VulkanApp {
             self.last_ui_refresh = Instant::now();
         }
 
+        let effective_hidden = self.compute_effective_hidden(&self.open_windows.clone());
+
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Discord Stream Privacy Filter");
-            ui.label("1. In Discord, share the 'Discord Stream Output' window.");
-            ui.label("2. Check windows below to HIDE them from your stream:");
+            ui.heading("CloakCast Stream Privacy Filter");
+            ui.label("Share 'Discord Stream Output' on Discord, then toggle windows below:");
             ui.add_space(6.0);
+
+            if ui
+                .checkbox(
+                    &mut self.hide_notifications,
+                    "Hide Windows Banner Notifications while streaming",
+                )
+                .changed()
+            {
+                set_windows_toasts_enabled(!self.hide_notifications);
+            }
+
+            ui.separator();
+
+            ui.strong("Default Executable Blacklist (.exe)");
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut self.new_exe_input);
+                if ui.button("Add .exe").clicked() && !self.new_exe_input.trim().is_empty() {
+                    let mut name = self.new_exe_input.trim().to_lowercase();
+                    if !name.ends_with(".exe") {
+                        name.push_str(".exe");
+                    }
+                    self.blacklisted_exes.insert(name);
+                    self.new_exe_input.clear();
+                }
+            });
+
+            let mut to_remove_exe = None;
+            ui.horizontal_wrapped(|ui| {
+                let mut sorted_exes: Vec<_> = self.blacklisted_exes.iter().cloned().collect();
+                sorted_exes.sort();
+                for exe in sorted_exes {
+                    if ui.small_button(format!("{} [x]", exe)).clicked() {
+                        to_remove_exe = Some(exe);
+                    }
+                }
+            });
+
+            if let Some(exe) = to_remove_exe {
+                self.blacklisted_exes.remove(&exe);
+            }
+
+            if !self.blacklisted_classes.is_empty() {
+                ui.add_space(4.0);
+                ui.strong("Hidden Window Classes");
+                let mut to_remove_class = None;
+                ui.horizontal_wrapped(|ui| {
+                    let mut sorted_classes: Vec<_> =
+                        self.blacklisted_classes.iter().cloned().collect();
+                    sorted_classes.sort();
+                    for cls in sorted_classes {
+                        if ui.small_button(format!("{} [x]", cls)).clicked() {
+                            to_remove_class = Some(cls);
+                        }
+                    }
+                });
+                if let Some(cls) = to_remove_class {
+                    self.blacklisted_classes.remove(&cls);
+                }
+            }
+
+            ui.separator();
 
             ui.horizontal(|ui| {
                 if ui.button("Refresh Now").clicked() {
@@ -531,22 +767,58 @@ impl VulkanApp {
                 }
             });
 
-            ui.separator();
+            ui.add_space(4.0);
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for win in &self.open_windows {
-                    let mut is_hidden = self.hidden_hwnds.contains(&win.hwnd);
-                    let width = win.rect.right - win.rect.left;
-                    let height = win.rect.bottom - win.rect.top;
+                    let is_blacklisted = self.blacklisted_exes.contains(&win.exe_name)
+                        || self.blacklisted_classes.contains(&win.class_name);
+                    let is_owner_hidden =
+                        win.owner_hwnd != 0 && effective_hidden.contains(&win.owner_hwnd);
+                    let mut is_hidden = effective_hidden.contains(&win.hwnd);
 
-                    let label = format!("{}  ({}x{})", win.title, width, height);
-                    if ui.checkbox(&mut is_hidden, label).changed() {
-                        if is_hidden {
-                            self.hidden_hwnds.insert(win.hwnd);
+                    ui.horizontal(|ui| {
+                        let width = win.rect.right - win.rect.left;
+                        let height = win.rect.bottom - win.rect.top;
+                        let suffix = if is_blacklisted {
+                            " [Blacklisted]"
+                        } else if is_owner_hidden {
+                            " [Sub-window]"
                         } else {
-                            self.hidden_hwnds.remove(&win.hwnd);
+                            ""
+                        };
+
+                        let label = format!(
+                            "{} [{}] ({})  [{}x{}]{}",
+                            win.title, win.class_name, win.exe_name, width, height, suffix
+                        );
+
+                        if ui.checkbox(&mut is_hidden, label).changed() {
+                            if is_hidden {
+                                self.hidden_hwnds.insert(win.hwnd);
+                            } else {
+                                self.hidden_hwnds.remove(&win.hwnd);
+                            }
                         }
-                    }
+
+                        if !self.blacklisted_classes.contains(&win.class_name)
+                            && ui
+                            .small_button("Hide Class")
+                            .on_hover_text(format!("Always hide class '{}'", win.class_name))
+                            .clicked()
+                        {
+                            self.blacklisted_classes.insert(win.class_name.clone());
+                        }
+
+                        if !self.blacklisted_exes.contains(&win.exe_name)
+                            && ui
+                            .small_button("Blacklist .exe")
+                            .on_hover_text(format!("Always hide all {} windows", win.exe_name))
+                            .clicked()
+                        {
+                            self.blacklisted_exes.insert(win.exe_name.clone());
+                        }
+                    });
                 }
             });
         });
@@ -708,7 +980,6 @@ impl VulkanApp {
                 .wait_dst_stage_mask(&wait_stages)
                 .command_buffers(std::slice::from_ref(&cmd))
                 .signal_semaphores(&signal_sems);
-
             self.device
                 .queue_submit(self.queue, &[submit_info], self.control_target.in_flight_fence)
                 .unwrap();
@@ -737,13 +1008,11 @@ impl VulkanApp {
         }
         full_output.textures_delta.clear();
     }
-
     fn render_stream_canvas(&mut self) {
         let size = self.canvas_target.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return;
         }
-
         unsafe {
             self.device
                 .wait_for_fences(&[self.canvas_target.in_flight_fence], true, u64::MAX)
@@ -751,11 +1020,12 @@ impl VulkanApp {
         }
 
         let live_windows = enumerate_windows(self.control_target.hwnd, self.canvas_target.hwnd);
+        let effective_hidden = self.compute_effective_hidden(&live_windows);
         let window_rects: Vec<(isize, RECT)> =
             live_windows.iter().map(|w| (w.hwnd, w.rect)).collect();
 
         self.capture_manager
-            .sync_and_update(&self.device, &window_rects, &self.hidden_hwnds);
+            .sync_and_update(&self.device, &window_rects, &effective_hidden);
 
         let acquire = unsafe {
             self.swapchain_loader.acquire_next_image(
@@ -795,7 +1065,47 @@ impl VulkanApp {
                 .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
                 .unwrap();
 
-            let barrier_to_clear = vk::ImageMemoryBarrier::default()
+            let mut acquired_mutexes = Vec::new();
+            for win in &live_windows {
+                if effective_hidden.contains(&win.hwnd) {
+                    continue;
+                }
+                let Some(cap) = self.capture_manager.captures.get_mut(&win.hwnd) else {
+                    continue;
+                };
+                if cap.keyed_mutex.AcquireSync(0, 50).is_err() {
+                    continue;
+                }
+                acquired_mutexes.push(cap.keyed_mutex.clone());
+
+                if !cap.vk_tex.initialized {
+                    let src_barrier = vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .image(cap.vk_tex.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ);
+
+                    self.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[src_barrier],
+                    );
+                    cap.vk_tex.initialized = true;
+                }
+            }
+
+            let barrier_to_render = vk::ImageMemoryBarrier::default()
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .image(dst_image)
@@ -815,7 +1125,7 @@ impl VulkanApp {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &[barrier_to_clear],
+                &[barrier_to_render],
             );
 
             let color_attachment = vk::RenderingAttachmentInfo::default()
@@ -838,157 +1148,51 @@ impl VulkanApp {
                 .color_attachments(std::slice::from_ref(&color_attachment));
 
             self.device.cmd_begin_rendering(cmd, &rendering_info);
-            self.device.cmd_end_rendering(cmd);
-
-            let barrier_to_blit_dst = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .image(dst_image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-
-            self.device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier_to_blit_dst],
-            );
+            self.compositor.begin_frame();
 
             let desk_w = GetSystemMetrics(SM_CXSCREEN).max(1) as f32;
             let desk_h = GetSystemMetrics(SM_CYSCREEN).max(1) as f32;
 
-            let canvas_w = self.canvas_target.extent.width as f32;
-            let canvas_h = self.canvas_target.extent.height as f32;
-
-            let mut acquired_mutexes = Vec::new();
-
             for win in &live_windows {
-                if self.hidden_hwnds.contains(&win.hwnd) {
+                if effective_hidden.contains(&win.hwnd) {
                     continue;
                 }
-                let Some(cap) = self.capture_manager.captures.get_mut(&win.hwnd) else {
+                let Some(cap) = self.capture_manager.captures.get(&win.hwnd) else {
                     continue;
                 };
-
-                if cap.keyed_mutex.AcquireSync(0, 50).is_err() {
-                    continue;
-                }
-                acquired_mutexes.push(cap.keyed_mutex.clone());
-
-                let raw_x0 = (win.rect.left as f32 / desk_w) * canvas_w;
-                let raw_y0 = (win.rect.top as f32 / desk_h) * canvas_h;
-                let raw_x1 = (win.rect.right as f32 / desk_w) * canvas_w;
-                let raw_y1 = (win.rect.bottom as f32 / desk_h) * canvas_h;
-                let raw_w = (raw_x1 - raw_x0).max(1.0);
-                let raw_h = (raw_y1 - raw_y0).max(1.0);
-
-                let dst_x0 = raw_x0.clamp(0.0, canvas_w) as i32;
-                let dst_y0 = raw_y0.clamp(0.0, canvas_h) as i32;
-                let dst_x1 = raw_x1.clamp(0.0, canvas_w) as i32;
-                let dst_y1 = raw_y1.clamp(0.0, canvas_h) as i32;
-
-                if dst_x1 <= dst_x0 || dst_y1 <= dst_y0 {
-                    continue;
-                }
-
-                let src_w = cap.vk_tex.width as f32;
-                let src_h = cap.vk_tex.height as f32;
-                let src_x0 = (((dst_x0 as f32 - raw_x0) / raw_w) * src_w).clamp(0.0, src_w) as i32;
-                let src_y0 = (((dst_y0 as f32 - raw_y0) / raw_h) * src_h).clamp(0.0, src_h) as i32;
-                let src_x1 = (((dst_x1 as f32 - raw_x0) / raw_w) * src_w).clamp(0.0, src_w) as i32;
-                let src_y1 = (((dst_y1 as f32 - raw_y0) / raw_h) * src_h).clamp(0.0, src_h) as i32;
-
-                if src_x1 <= src_x0 || src_y1 <= src_y0 {
-                    continue;
-                }
-
                 if !cap.vk_tex.initialized {
-                    let src_barrier = vk::ImageMemoryBarrier::default()
-                        .old_layout(vk::ImageLayout::UNDEFINED)
-                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                        .image(cap.vk_tex.image)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        })
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-
-                    self.device.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[src_barrier],
-                    );
-                    cap.vk_tex.initialized = true;
+                    continue;
                 }
 
-                let blit = vk::ImageBlit::default()
-                    .src_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .src_offsets([
-                        vk::Offset3D {
-                            x: src_x0,
-                            y: src_y0,
-                            z: 0,
-                        },
-                        vk::Offset3D {
-                            x: src_x1,
-                            y: src_y1,
-                            z: 1,
-                        },
-                    ])
-                    .dst_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .dst_offsets([
-                        vk::Offset3D {
-                            x: dst_x0,
-                            y: dst_y0,
-                            z: 0,
-                        },
-                        vk::Offset3D {
-                            x: dst_x1,
-                            y: dst_y1,
-                            z: 1,
-                        },
-                    ]);
+                let actual_w = cap.content_w.max(1) as f32;
+                let actual_h = cap.content_h.max(1) as f32;
 
-                self.device.cmd_blit_image(
+                let x0 = (win.rect.left as f32 / desk_w) * 2.0 - 1.0;
+                let y0 = 1.0 - (win.rect.top as f32 / desk_h) * 2.0;
+                let x1 = ((win.rect.left as f32 + actual_w) / desk_w) * 2.0 - 1.0;
+                let y1 = 1.0 - ((win.rect.top as f32 + actual_h) / desk_h) * 2.0;
+
+                let u_max = (actual_w / cap.vk_tex.width as f32).clamp(0.01, 1.0);
+                let v_max = (actual_h / cap.vk_tex.height as f32).clamp(0.01, 1.0);
+
+                let push = QuadPushConstants {
+                    dst_rect: [x0, y0, x1, y1],
+                    uv_rect: [0.0, 0.0, u_max, v_max],
+                };
+
+                self.compositor.draw_window(
+                    &self.device,
                     cmd,
-                    cap.vk_tex.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    dst_image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[blit],
-                    vk::Filter::LINEAR,
+                    self.canvas_target.extent,
+                    cap.vk_tex.view,
+                    push,
                 );
             }
 
+            self.device.cmd_end_rendering(cmd);
+
             let barrier_to_present = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
                 .image(dst_image)
                 .subresource_range(vk::ImageSubresourceRange {
@@ -998,11 +1202,11 @@ impl VulkanApp {
                     base_array_layer: 0,
                     layer_count: 1,
                 })
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
 
             self.device.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -1053,11 +1257,14 @@ impl VulkanApp {
         }
     }
 }
-
 impl Drop for VulkanApp {
     fn drop(&mut self) {
+        if self.hide_notifications {
+            set_windows_toasts_enabled(true);
+        }
         unsafe {
             self.device.device_wait_idle().unwrap();
+            self.compositor.destroy(&self.device);
             self.capture_manager.destroy(&self.device);
             ManuallyDrop::drop(&mut self.egui_renderer);
             self.control_target
@@ -1070,7 +1277,6 @@ impl Drop for VulkanApp {
         }
     }
 }
-
 struct AppRunner {
     app: Option<VulkanApp>,
 }
@@ -1081,10 +1287,8 @@ impl ApplicationHandler for AppRunner {
             self.app = Some(VulkanApp::new(event_loop));
         }
     }
-
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(app) = &mut self.app else { return };
-
         if id == app.control_target.window.id() {
             let response = app
                 .egui_state

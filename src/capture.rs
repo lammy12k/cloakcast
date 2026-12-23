@@ -34,6 +34,7 @@ use windows::{
 
 pub struct ImportedVkTexture {
     pub image: vk::Image,
+    pub view: vk::ImageView,
     pub memory: vk::DeviceMemory,
     pub width: u32,
     pub height: u32,
@@ -49,6 +50,8 @@ pub struct WindowCapture {
     pub vk_tex: ImportedVkTexture,
     pub width: u32,
     pub height: u32,
+    pub content_w: u32,
+    pub content_h: u32,
 }
 
 pub struct CaptureManager {
@@ -61,10 +64,7 @@ pub struct CaptureManager {
 }
 
 impl CaptureManager {
-    pub fn new(
-        instance: &ash::Instance,
-        physical_device: vk::PhysicalDevice,
-    ) -> Result<Self> {
+    pub fn new(instance: &ash::Instance, physical_device: vk::PhysicalDevice) -> Result<Self> {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
@@ -206,11 +206,25 @@ impl CaptureManager {
             mem
         };
 
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(vk_image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::B8G8R8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let vk_view = unsafe { vk_device.create_image_view(&view_info, None).unwrap() };
+
         Ok((
             d3d_tex,
             keyed_mutex,
             ImportedVkTexture {
                 image: vk_image,
+                view: vk_view,
                 memory: vk_memory,
                 width: w,
                 height: h,
@@ -243,6 +257,7 @@ impl CaptureManager {
                 let _ = cap.session.Close();
                 let _ = cap.frame_pool.Close();
                 unsafe {
+                    vk_device.destroy_image_view(cap.vk_tex.view, None);
                     vk_device.destroy_image(cap.vk_tex.image, None);
                     vk_device.free_memory(cap.vk_tex.memory, None);
                 }
@@ -270,6 +285,41 @@ impl CaptureManager {
             if let Some(cap) = self.captures.get_mut(&hwnd_raw) {
                 if let Ok(frame) = cap.frame_pool.TryGetNextFrame() {
                     if let Ok(content_size) = frame.ContentSize() {
+                        let cw = (content_size.Width.max(1)) as u32;
+                        let ch = (content_size.Height.max(1)) as u32;
+
+                        if cw != cap.width || ch != cap.height {
+                            let _ = cap.frame_pool.Recreate(
+                                &self.winrt_device,
+                                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                1,
+                                content_size,
+                            );
+                            if let Ok((new_d3d, new_mutex, new_vk)) =
+                                Self::create_shared_texture_pair(
+                                    &self.d3d_device,
+                                    &self.mem_props,
+                                    vk_device,
+                                    cw,
+                                    ch,
+                                )
+                            {
+                                unsafe {
+                                    let _ = vk_device.device_wait_idle();
+                                    vk_device.destroy_image_view(cap.vk_tex.view, None);
+                                    vk_device.destroy_image(cap.vk_tex.image, None);
+                                    vk_device.free_memory(cap.vk_tex.memory, None);
+                                }
+                                cap.shared_d3d_tex = new_d3d;
+                                cap.keyed_mutex = new_mutex;
+                                cap.vk_tex = new_vk;
+                                cap.width = cw;
+                                cap.height = ch;
+                                cap.content_w = cw;
+                                cap.content_h = ch;
+                            }
+                        }
+
                         if let Ok(surface) = frame.Surface() {
                             if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
                                 if let Ok(src_tex) =
@@ -280,42 +330,12 @@ impl CaptureManager {
                                         src_tex.GetDesc(&mut src_desc);
                                     }
 
-                                    let tex_w = src_desc.Width.max(1);
-                                    let tex_h = src_desc.Height.max(1);
-
-                                    if tex_w != cap.width || tex_h != cap.height {
-                                        let _ = cap.frame_pool.Recreate(
-                                            &self.winrt_device,
-                                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                            1,
-                                            content_size,
-                                        );
-                                        if let Ok((new_d3d, new_mutex, new_vk)) =
-                                            Self::create_shared_texture_pair(
-                                                &self.d3d_device,
-                                                &self.mem_props,
-                                                vk_device,
-                                                tex_w,
-                                                tex_h,
-                                            )
-                                        {
-                                            unsafe {
-                                                let _ = vk_device.device_wait_idle();
-                                                vk_device.destroy_image(cap.vk_tex.image, None);
-                                                vk_device.free_memory(cap.vk_tex.memory, None);
-                                            }
-                                            cap.shared_d3d_tex = new_d3d;
-                                            cap.keyed_mutex = new_mutex;
-                                            cap.vk_tex = new_vk;
-                                            cap.width = tex_w;
-                                            cap.height = tex_h;
-                                        }
-                                    }
-
-                                    if tex_w == cap.width
-                                        && tex_h == cap.height
+                                    if src_desc.Width == cap.width
+                                        && src_desc.Height == cap.height
                                         && src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
                                     {
+                                        cap.content_w = cw;
+                                        cap.content_h = ch;
                                         unsafe {
                                             if cap.keyed_mutex.AcquireSync(0, 100).is_ok() {
                                                 self.d3d_context
@@ -389,6 +409,8 @@ impl CaptureManager {
             vk_tex,
             width: w,
             height: h,
+            content_w: w,
+            content_h: h,
         })
     }
 
@@ -397,6 +419,7 @@ impl CaptureManager {
             let _ = cap.session.Close();
             let _ = cap.frame_pool.Close();
             unsafe {
+                vk_device.destroy_image_view(cap.vk_tex.view, None);
                 vk_device.destroy_image(cap.vk_tex.image, None);
                 vk_device.free_memory(cap.vk_tex.memory, None);
             }
